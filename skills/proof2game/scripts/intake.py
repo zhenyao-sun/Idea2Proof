@@ -207,7 +207,14 @@ def init_target(project, request):
     if extension not in (".tex", ".md", ".markdown", ".pdf"):
         raise ValueError("Supply an existing LaTeX, Markdown or PDF manuscript, or an arXiv link.")
     project_type = request.get("project_type")
-    if project_type == "public":
+    if project_type == "research":
+        if request.get("source_url") or request.get("arxiv_link"):
+            version = public_target(request, extension)
+        else:
+            version = {"version": request.get("version", "provided manuscript"),
+                       "source_url": None, "public_date": None, "publication_evidence": None}
+        version["cutoff"] = None
+    elif project_type == "public":
         version = public_target(request, extension)
     elif project_type == "unpublished":
         if request.get("arxiv_link"):
@@ -482,6 +489,12 @@ def check_external_reference(target, reference):
             # Earlier versions and supported formats of the same arXiv work are
             # still target inputs. Other scholarly aliases require verified evidence.
             same_work |= original["arxiv_id"] == cited["arxiv_id"]
+    if target["project_type"] == "research":
+        # Public editions are eligible, even when the work was also supplied.
+        # Identical bytes from a private input require separate public-edition
+        # evidence before the coordinator can record the input as public.
+        if not (same_bytes and not target_url):
+            return
     if same_bytes or same_work:
         raise ValueError("Target input cannot be cited as an external source; "
                          "use internal Statement/Proof interfaces or an independent eligible publication.")

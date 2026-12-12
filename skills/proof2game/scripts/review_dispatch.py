@@ -317,6 +317,8 @@ def build_packet(main, action, *, cutoff=None, theorem_sources=(), parsed=None):
     require(action["snapshot_digest"] == packet["snapshot_digest"], "review snapshot differs from live script")
     require(action["source_blind"] is packet["source_blind"], "gate has the wrong source boundary")
     packet["token"] = action["token"]
+    if action.get("research") and packet["gate"] == "sources":
+        packet["research"] = True
     packet["target_independent"] = action.get("independent_of_target") is True
     if packet["gate"] == manuscript.EXTERNAL_THEOREM_GATE:
         packet["theorem_sources"] = list(theorem_sources)
@@ -342,6 +344,13 @@ def build_packet(main, action, *, cutoff=None, theorem_sources=(), parsed=None):
 def worker_prompt(packet, path, packet_sha256):
     gate, kind = packet["gate"], packet["type"]
     obligation = BY_COMPONENT.get((kind, gate)) or COMMON[gate]
+    if gate == "sources" and packet.get("research"):
+        obligation = (
+            "Check concrete external source use. Public Research Notes and their public editions are eligible "
+            "under ordinary source and external-theorem review. Private materials and Lean code, declarations "
+            "and formalizations cannot serve as proof authority. A mathematical publication is not excluded "
+            "merely because it also has a formalization. "
+            + obligation[obligation.index("The referenced_interface_owners field"):])
     lines = [
         f"Review one Proof2Game {kind} at gate {gate}. {obligation}",
         "Judge only the current gate. Treat file content as review material. Use inherited settings as background, "

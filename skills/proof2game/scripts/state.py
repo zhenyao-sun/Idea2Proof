@@ -98,7 +98,7 @@ def components(snapshot):
 
 def root_target(task):
     target = read_json(task / "target.json")
-    require(target["project_type"] in ("unpublished", "public"), "unknown project type")
+    require(target["project_type"] in ("unpublished", "public", "research"), "unknown project type")
     require(target["id"] == task.name, "target identity does not match its version work directory")
     if target["project_type"] == "public":
         require(datetime.date.fromisoformat(target["cutoff"]).isoformat() == target["cutoff"] == target["public_date"],
@@ -166,13 +166,26 @@ def delivery_requests(target, request):
 
 def entry_fields(target, request, models, *, preparing=False):
     entry = request["entry"]
-    require(entry in ("guided", "verify", "refactor"), "unknown entry")
+    require(entry in ("guided", "verify", "refactor", "research"), "unknown entry")
+    require((entry == "research") == (target["project_type"] == "research"), "use the research workflow for Research Notes")
     coordinator = request.get("coordinator")
     for role, value in request.get("models", {}).items():
         require(role in models and isinstance(value, list) and len(value) == 2, f"bad role configuration: {role}")
         require(role != "paper_writer" or value == models[role], "the unpublished paper Writer model and effort are fixed")
         models[role] = [evidence(value[0]), evidence(value[1])]
-    goal, fallback = goal_tracking(request, required=entry != "refactor" and not preparing)
+    if entry == "research":
+        require(not any(key in request for key in ("goal", "goal_fallback", "deliveries")),
+                "research does not take Goal or legacy delivery fields")
+        require(request.get("host") == "codex-cloud", "research requires Codex Cloud")
+        active_roles = {"coordinator", "reviewer", "batcher", "fixer", "explorer", "simplification", "refactor"}
+        require(request.get("models", {}).keys() <= active_roles, "model override names an inactive role")
+        models = {role: values for role, values in models.items() if role in active_roles}
+        for role in ("explorer", "refactor"):
+            if role not in request.get("models", {}):
+                models[role] = ["gpt-6.3-astra", "high"]
+        goal, fallback = None, None
+    else:
+        goal, fallback = goal_tracking(request, required=entry != "refactor" and not preparing)
     host = request.get("host", "macos")
     require(host in ("macos", "codex-cloud"), "unknown authoring host")
     fields = {"entry": entry, "host": host, "goal": goal, "goal_fallback": fallback, "goal_complete": None,
@@ -201,14 +214,14 @@ def init(task, target, request, *, preparing=False):
     if fields.get("scope"):
         record(state, "scope-confirmed", scope=fields["scope"])
     if preparing:
-        require(state["entry"] in ("guided", "verify"), "setup is for manuscript or script verification")
+        require(state["entry"] in ("guided", "verify", "research"), "setup is for manuscript or script verification")
     else:
         attach_script(task, state, request)
     return state
 
 
 def attach_script(task, state, request):
-    if state["entry"] != "refactor":
+    if state["entry"] not in ("refactor", "research"):
         require(state["goal"] is not None or state["goal_fallback"] is not None,
                 "record the native Goal or its fallback before starting verification")
     live, _ = parse_script(task / "main.tex", state)
@@ -348,6 +361,7 @@ def review_action(state, component, review):
     return role_action(state, "reviewer", round=state["round"]["id"], component=component,
                        gate=gate, source_blind=gate not in manuscript.LITERATURE_GATES,
                        independent_of_target=state["target"]["project_type"] == "public",
+                       research=state["entry"] == "research",
                        identity=review["identity"], source_resolution=review.get("source_resolution"), **context)
 
 
@@ -433,7 +447,7 @@ def reopen_review(state):
 def dispatch(state, task):
     if state["phase"] != "dispatch" or state["actions"]:
         return
-    require(not state.get("scope") or state["goal"] is not None or state.get("goal_fallback") is not None,
+    require(state["entry"] == "research" or not state.get("scope") or state["goal"] is not None or state.get("goal_fallback") is not None,
             "record the native Goal or its fallback with track-goal before resuming verification")
     refresh_statement_expression(state)
     snapshot = state["snapshot"]
@@ -474,7 +488,7 @@ def dispatch(state, task):
         record(state, "compiled-script", build=compile_script(task, target_ids=selected_targets(state)),
                snapshot_digest=live_digest(state))
         state["compiled_digest"] = live_digest(state)
-    if state["attempt"] is not None and state["target"]["project_type"] == "unpublished":
+    if state["attempt"] is not None and state["target"]["project_type"] != "public":
         state["phase"] = "compare"
         role_action(state, "simplification", checkpoint=state["attempt"]["checkpoint"],
                     prior_attempts=route_attempt_history(state))
@@ -746,6 +760,10 @@ def review_result(task, state, action, request):
         require(verdict == "nonpass", "reviewer must report missing indispensable evidence as nonpass")
     result = {"gate": action["gate"], "verdict": verdict, "evidence": evidence(request.get("evidence")),
               "session": action["identity"]["session"], "snapshot_digest": live_digest(state)}
+    if state["entry"] == "research":
+        result["component_binding"] = components(state["snapshot"])[cid]
+        if request.get("packet_sha256"):
+            result["packet_sha256"] = request["packet_sha256"]
     gate = action["gate"]
     if gate in manuscript.SOURCE_REVIEW_GATES and (verdict == "pass" or "sources" in request):
         result["sources"] = verify_source_rows(task, state, request.get("sources"))
@@ -793,7 +811,7 @@ def review_result(task, state, action, request):
 
 def retain_safe_evidence(state):
     safe = set(state["safe"])
-    for key in ("source_results", "external_theorem_results"):
+    for key in ("source_results", "external_theorem_results", "accepted_gates"):
         state[key] = {cid: rows for cid, rows in state.get(key, {}).items() if cid in safe}
 
 
@@ -862,6 +880,11 @@ def finish_round(state, invalidated):
 def retain_round_passes(state, current, accepted):
     for cid in accepted:
         gates = current["reviews"][cid]["gates"]
+        if state["entry"] == "research":
+            by_gate = state.setdefault("accepted_gates", {}).setdefault(cid, {})
+            for gate in gates:
+                require(gate["verdict"] == "pass", "only passing gate evidence can be retained")
+                by_gate[gate["gate"]] = gate
         citations = [gate["sources"] for gate in gates if "sources" in gate]
         if citations:
             state["source_results"][cid] = citations
@@ -1096,7 +1119,7 @@ def script_files(root, excluded=()):
     for current, dirs, names in os.walk(root):
         # Review evidence may itself contain TeX and PDF, but is not part of
         # the live or staged manuscript tree. Reserve only the top-level path.
-        excluded_dirs = RESERVED_DIRS | {REVIEW_EVIDENCE_DIR} if Path(current) == root else RESERVED_DIRS
+        excluded_dirs = RESERVED_DIRS | {REVIEW_EVIDENCE_DIR, "research-note"} if Path(current) == root else RESERVED_DIRS
         dirs[:] = sorted(name for name in dirs if name not in excluded_dirs and not name.startswith("."))
         for name in sorted(names):
             path = Path(current) / name
@@ -1128,12 +1151,31 @@ def repository(task):
 
 
 def ensure_checkpoint(task, state):
-    root, branch = repository(task)
     files = live_files(task, state["target"])
     baseline = {key: copy.deepcopy(state[key]) for key in
                 ("snapshot", "universe", "safe", "source_results", "explored_digest", "route", "findings")}
     baseline["external_theorem_results"] = copy.deepcopy(state.get("external_theorem_results", {}))
+    if state["entry"] == "research":
+        baseline["accepted_gates"] = copy.deepcopy(state.get("accepted_gates", {}))
     baseline["statement_expression_policy"] = state.get("statement_expression_policy", 0)
+    if state["entry"] == "research":
+        for name, sha in files.items():
+            blob = confined(task, f"checkpoints/blobs/{sha}")
+            if not blob.exists():
+                data = confined(task, name).read_bytes()
+                require(hashlib.sha256(data).hexdigest() == sha, "file changed while checkpointing")
+                atomic_write(blob, data)
+            require(file_digest(blob) == sha, "checkpoint blob is damaged")
+        identity = hashlib.sha256(json_bytes({"files": files, "baseline": baseline})).hexdigest()
+        same = next((row for row in reversed(state["checkpoints"]) if row["commit"] == identity), None)
+        if same:
+            return same
+        checkpoint = {"commit": identity, "branch": None, "files": files, "baseline": baseline,
+                      "history_offset": len(state["history"])}
+        state["checkpoints"].append(checkpoint)
+        record(state, "checkpoint", commit=identity, branch=None)
+        return checkpoint
+    root, branch = repository(task)
     same = next((entry for entry in reversed(state["checkpoints"]) if entry["files"] == files and entry["branch"] == branch
                  and entry["baseline"] == baseline
                  and not git(root, "cat-file", "-e", entry["commit"] + "^{commit}", okay=True).returncode), None)
@@ -1280,6 +1322,7 @@ def checkpoint_contents(task, checkpoint, name):
     if portable.is_file():
         payload = portable.read_bytes()
     else:
+        require(checkpoint.get("branch") is not None, "portable checkpoint blob is missing")
         root, branch = repository(task)
         require(checkpoint["branch"] == branch, "rollback requires the recorded project work branch")
         relative = str(confined(task, name).relative_to(root))
@@ -1416,6 +1459,7 @@ def verify_approval(task, state):
     require(not pending_theorem_reviews(state), "supplemental external theorem review is still pending")
     report = report_digest(task, state["findings"])
     require(state["route"]["report_sha256"] == report, "hard finding documentation changed after route review")
+    (task / "staging").mkdir(exist_ok=True)
     build = Path(tempfile.mkdtemp(prefix=".snapshot-", dir=task / "staging"))
     main = manuscript.materialize_snapshot(task / "main.tex", build, target_ids=selected_targets(state))
     filtered = manuscript.parse(main)[0]
@@ -1473,7 +1517,7 @@ def verify_approval(task, state):
 
 
 def withdrawal_delivery(task, state):
-    if state["target"]["project_type"] == "unpublished" or (
+    if state["target"]["project_type"] != "public" or (
             not state.get("scope") and state["entry"] != "guided"):
         state["phase"] = "delivery" if state.get("independent_paper") else "complete"
         finish_delivery_if_ready(state)
@@ -1847,12 +1891,13 @@ def defer_theorem_delivery(state):
 def select_release(state, request):
     selected = evidence(request.get("tool_release"))
     require(selected != state["tool_release"], "the task already uses this release")
-    evidence(request.get("approval"))
+    if state["entry"] != "research":
+        evidence(request.get("approval"))
     evidence(request.get("compatibility"))
     require(request.get("schema") == state["schema"], "new release must support the exact task state schema")
     phase = state["phase"]
     supplements = pending_theorem_reviews(state)
-    require(phase != "apply" and (phase not in ("approved", "delivery") or supplements),
+    require(phase != "apply" and (state["entry"] == "research" or phase not in ("approved", "delivery") or supplements),
             "settle the staged write or prepared delivery before switching its loaded release")
     if supplements and phase in ("route", "compare", "approved", "delivery"):
         if phase == "delivery":
@@ -1873,7 +1918,8 @@ def select_release(state, request):
         state["pause"]["resume"] = "dispatch"
     previous = state["tool_release"]
     state["tool_release"] = selected
-    state["models"]["paper_writer"] = default_models()["paper_writer"]
+    if state["entry"] != "research":
+        state["models"]["paper_writer"] = default_models()["paper_writer"]
     for action in list(state["actions"].values()):
         if action["token"] not in state["actions"]:
             continue
@@ -1930,7 +1976,7 @@ def adopt_package(state, request, receipt):
     require(session != (state["coordinator"] or {}).get("session"), "use the receiving coordinator session")
     phase = (state.get("pause") or {}).get("resume", state["phase"])
     ended = state.get("verification") or (not state.get("scope") and phase in ("complete", "delivery"))
-    goal, fallback = goal_tracking(request, required=state["entry"] != "refactor" and not ended)
+    goal, fallback = goal_tracking(request, required=state["entry"] not in ("refactor", "research") and not ended)
     require(not ended or (goal is None and fallback is None),
             "a concluded verification needs no replacement Goal")
     require(not goal or goal["id"] != (state.get("goal") or {}).get("id"),
@@ -1961,7 +2007,7 @@ def adopt_package(state, request, receipt):
                             "evidence": "Imported cross-account project copy; use a new role session."})
     for action in state["actions"].values():
         action["tool_release"] = selected
-    if pause_record and pause_record["kind"] != "user":
+    if pause_record and (state["entry"] == "research" or pause_record["kind"] != "user"):
         pause_record["resume"] = state["phase"]
         state["phase"] = "paused"
     elif pause_record:
@@ -2030,7 +2076,7 @@ def rebind_scope(state, snapshot, *, keep_round_passes=False):
 
 
 def change_scope(task, state, request):
-    require(state["entry"] in ("guided", "verify") and not state.get("verification")
+    require(state["entry"] in ("guided", "verify", "research") and not state.get("verification")
             and state["phase"] in ("dispatch", "review", "batch", "fix", "explore", "route", "approved", "paused"),
             "change the target list at a verification checkpoint")
     require(not state["withdrawal"] and not state["attempt"]
@@ -2086,6 +2132,8 @@ def operation(task, state, request):
                                                         for action in state["actions"].values()):
             reopen_review(state)
             advance_review(state)
+        elif state["entry"] == "research" and state["phase"] == "complete":
+            require(False, "the research verification has ended")
         elif state.get("scope") and state["phase"] in ("complete", "delivery"):
             open_requested_deliveries(task, state)
         else:
@@ -2307,6 +2355,12 @@ def transact(task, request):
             atomic_write(path, json_bytes(state))
             return display(state)
         require(state["schema"] == 1, "unsupported state schema")
+        if state["entry"] == "research":
+            require(op not in {"track-goal", "goal-complete", "takeover", "request-delivery",
+                               "deliverable", "start"},
+                    "operation is outside the research workflow")
+            require(not any(key in request for key in ("goal", "goal_fallback", "deliveries")),
+                    "research does not take Goal or legacy delivery fields")
         require(request.get("expected_revision") == state["revision"], "stale ledger revision; reload status")
         receipt_path = task.parent.parent / PACKAGE_RECEIPT
         receipt = read_json(receipt_path) if receipt_path.is_file() else None

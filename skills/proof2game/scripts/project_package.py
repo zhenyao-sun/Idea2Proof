@@ -243,7 +243,7 @@ def summary(manifest, package_id):
     return {key: value for key, value in manifest.items() if key != "files"} | {"package_id": package_id}
 
 
-def import_project(archive_path, destination):
+def import_project(archive_path, destination, *, migrate=None):
     destination = destination.parent.resolve() / destination.name
     destination.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(archive_path) as archive:
@@ -278,9 +278,12 @@ def import_project(archive_path, destination):
                         raise ValueError(f"Missing portable rollback data: {sha}")
             # Initialize without inheriting a surrounding workspace repository or
             # the sender's configuration, branches or Git objects.
-            started = intake.git(project, "init", "--quiet", "--template=")
-            if started.returncode:
-                raise ValueError(started.stderr or "Could not initialize the receiving project repository.")
+            if migrate is not None:
+                migrate(task)
+            if state.root_target(task)["project_type"] != "research":
+                started = intake.git(project, "init", "--quiet", "--template=")
+                if started.returncode:
+                    raise ValueError(started.stderr or "Could not initialize the receiving project repository.")
             intake.write_json(project / state.PACKAGE_RECEIPT, receipt)
             destination.mkdir()
             try:
