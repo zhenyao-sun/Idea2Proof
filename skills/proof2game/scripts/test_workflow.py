@@ -129,7 +129,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_public_input_is_eligible_without_note_date_cutoff(self):
         with tempfile.TemporaryDirectory() as temporary:
-            project = Path(temporary)
+            project = Path(temporary).resolve()
             pdf = project / "note.pdf"
             make_pdf(pdf)
             public = source_data("2020-01-05")
