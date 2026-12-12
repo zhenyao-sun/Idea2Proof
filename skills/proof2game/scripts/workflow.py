@@ -64,18 +64,22 @@ def resume(task, request):
     head = verify_main()
     task = require_research(task)
     before = state.transact(task, {"op": "status"})
-    if before.get("pending_write"):
-        before = state.transact(task, {"op": "recover"})
     ledger = before["state"]
-    state.require(ledger and not before.get("stale"), "restore a consistent checkpoint before resuming")
-    marker = task.parent.parent / state.PACKAGE_RECEIPT
-    imported = state.read_json(marker) if marker.is_file() else {}
-    if imported.get("task_id") == task.name and imported.get("package_id") != ledger.get("package_id"):
+    state.require(ledger, "restore a consistent checkpoint before resuming")
+    session = state.check_coordinator(request.get("coordinator"), ledger["models"]["coordinator"], "codex-cloud")
+    if state.pending_import(task, ledger):
+        state.require(not before.get("pending_write") and not before.get("stale"),
+                      "restore a consistent checkpoint before adopting")
         return state.transact(task, {"op": "adopt-package", "expected_revision": ledger["revision"],
                                      "tool_release": head, "coordinator": request.get("coordinator"),
                                      "confirmation": request.get("confirmation")})
-    state.require((request.get("coordinator") or {}).get("session") == ledger["coordinator"]["session"],
+    state.require(session == ledger["coordinator"]["session"],
                   "a replacement session must restore and adopt a private checkpoint")
+    if before.get("pending_write"):
+        before = state.transact(task, {"op": "recover", "coordinator_session": session,
+                                       "expected_revision": ledger["revision"]})
+        ledger = before["state"]
+    state.require(not before.get("stale"), "restore a consistent checkpoint before resuming")
     if head == ledger["tool_release"]:
         return before
     return state.transact(task, {"op": "select-release", "expected_revision": ledger["revision"],
@@ -149,6 +153,7 @@ def final_package(task, output):
         fcntl.flock(lock, fcntl.LOCK_EX)
         state.require(not (task / state.JOURNAL_FILE).exists(), "recover the interrupted transaction first")
         ledger = state.read_json(task / state.STATE_FILE)
+        state.require(not state.pending_import(task, ledger), "adopt the restored checkpoint before final delivery")
         verification = ledger.get("verification") or {}
         state.require(ledger["phase"] == "complete" and verification.get("outcome") == "verified",
                       "same-version mathematical and closing review must pass first")

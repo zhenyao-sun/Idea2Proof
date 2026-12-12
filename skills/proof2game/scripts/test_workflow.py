@@ -147,3 +147,44 @@ class WorkflowTest(unittest.TestCase):
                 for row, key in ((original, "original"), (later, "later"))
             ]})
             self.assertEqual(len(allowed["sources"]), 2)
+
+    def test_pause_and_recovery_reject_unauthorized_progress(self):
+        run = test_state.Ledger()
+        run.setUp()
+        self.addCleanup(run.doCleanups)
+        note = run.project / "sample.md"
+        note.write_text("Synthetic recovery test")
+        coordinator = {"session": "fixture-coordinator", "model": "gpt-6.2-sol",
+                       "effort": "medium", "evidence": "synthetic"}
+        with patch.object(workflow, "verify_main", return_value="e" * 40):
+            run.data = workflow.begin(run.project, {
+                "note": {"input": str(note)}, "scope": run.scope(), "coordinator": coordinator,
+            })
+            run.task = Path(run.data["task"])
+            shutil.copyfile(ASSETS / "script-template.tex", run.task / "main.tex")
+            shutil.copytree(ASSETS / "script-example", run.task / "components")
+            run.change("init")
+            run.change("pause", kind="user", evidence="synthetic explicit pause")
+            ledger_file = run.task / state.STATE_FILE
+            before = ledger_file.read_bytes()
+            with self.assertRaisesRegex(state.Rejected, "research task is paused"):
+                run.change("advance")
+            with self.assertRaisesRegex(state.Rejected, "research task is paused"):
+                run.change("source-resolve")
+            self.assertEqual(ledger_file.read_bytes(), before)
+
+            journal = run.task / state.JOURNAL_FILE
+            revision = run.data["state"]["revision"]
+            state.atomic_write(journal, state.json_bytes({
+                "expected_revision": revision,
+                "state": {**run.data["state"], "revision": revision + 1},
+                "changes": {},
+            }))
+            with self.assertRaisesRegex(state.Rejected, "replacement session must restore"):
+                workflow.resume(run.task, {"coordinator": {**coordinator, "session": "other"}})
+            self.assertTrue(journal.is_file())
+            self.assertEqual(ledger_file.read_bytes(), before)
+            resumed = workflow.resume(run.task, {"coordinator": coordinator})
+            self.assertEqual(resumed["state"]["revision"], revision + 1)
+            self.assertEqual(resumed["state"]["phase"], "paused")
+            self.assertFalse(journal.exists())

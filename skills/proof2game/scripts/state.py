@@ -2325,6 +2325,16 @@ def compact_display(result):
     return {**result, "state": summary}
 
 
+def pending_import(task, ledger):
+    marker = task.parent.parent / PACKAGE_RECEIPT
+    receipt = read_json(marker) if marker.is_file() else None
+    if (receipt and receipt.get("task_id") == task.name
+            and receipt["ledger_revision"] is not None
+            and receipt["package_id"] != ledger.get("package_id")):
+        return receipt
+    return None
+
+
 def transact(task, request):
     task = resolve_task_path(task)
     path = task / STATE_FILE
@@ -2344,6 +2354,11 @@ def transact(task, request):
             return display(state, stale=stale, pending=pending.exists())
         if op == "recover":
             require(pending.is_file(), "no interrupted candidate transaction")
+            if state and state["entry"] == "research":
+                require(request.get("coordinator_session") == state["coordinator"]["session"],
+                        "only the bound research coordinator can recover a pending write")
+                require(not pending_import(task, state), "bind the receiving chat before recovering writes")
+                require(request.get("expected_revision") == state["revision"], "stale recovery revision")
             return display(replay_journal(task))
         require(not pending.exists(), "candidate write interrupted; run recover")
         target = root_target(task)
@@ -2362,13 +2377,13 @@ def transact(task, request):
             require(not any(key in request for key in ("goal", "goal_fallback", "deliveries")),
                     "research does not take Goal or legacy delivery fields")
         require(request.get("expected_revision") == state["revision"], "stale ledger revision; reload status")
-        receipt_path = task.parent.parent / PACKAGE_RECEIPT
-        receipt = read_json(receipt_path) if receipt_path.is_file() else None
-        needs_adoption = (receipt and receipt.get("task_id") == task.name
-                          and receipt["ledger_revision"] is not None
-                          and receipt["package_id"] != state.get("package_id"))
+        receipt = pending_import(task, state)
+        needs_adoption = receipt is not None
         require(not needs_adoption or op == "adopt-package",
                 "bind the receiving chat with adopt-package before continuing")
+        if state["entry"] == "research" and state["phase"] == "paused":
+            require(op in {"adopt-package", "refactor-decision", "checkpoint", "select-release", "set-scope"},
+                    "the research task is paused; record the authorized resume first")
         if op == "adopt-package":
             require(needs_adoption and target == state["target"], "no matching imported checkpoint to adopt")
             if state["snapshot"]:
