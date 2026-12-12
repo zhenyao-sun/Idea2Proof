@@ -10,7 +10,8 @@ import subprocess
 import sys
 import tempfile
 
-UPSTREAM = "https://github.com/zhenyao-sun/Proof2Game.git"
+UPSTREAM = "https://github.com/zhenyao-sun/Idea2Proof.git"
+FORMER_UPSTREAM = "https://github.com/zhenyao-sun/Proof2Game.git"
 LEGACY_UPSTREAM = "https://github.com/zhenyao-sun/MathGrove.git"
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 OID = re.compile(r"[0-9a-f]{40}\Z")
@@ -64,7 +65,7 @@ def verify(repo, local_commit=None):
     if Path(git("rev-parse", "--show-toplevel", cwd=repo)).resolve() != repo:
         raise ReleaseError("The release must be the root of its own Git checkout")
     origin = git("config", "--get", "remote.origin.url", cwd=repo)
-    if origin not in (UPSTREAM, LEGACY_UPSTREAM):
+    if origin not in (UPSTREAM, FORMER_UPSTREAM, LEGACY_UPSTREAM):
         raise ReleaseError("The checkout origin differs from the Proof2Game upstream")
     if git("status", "--porcelain=v1", "--untracked-files=all", cwd=repo):
         raise ReleaseError("The installed checkout contains local changes. Preserve it and use a clean release.")
