@@ -35,7 +35,7 @@ To check session capacity, use `python3 scripts/state.py --task TASK --host-sess
 | `adopt-package` | For a [private ZIP import](project-package.md), use the receiving `coordinator`, verified `tool_release`, and explicit continuation `confirmation`. For unfinished verification use this chat's own `goal` or applicable `goal_fallback`. Accepted evidence stays at its saved revision, and unfinished workers get fresh identities. |
 | `advance` | After setup, dispatch the next work. At a same-version route pass, seal the verified script and return `state.verification`. After confirmed final withdrawal, record the ended verification with outcome `withdrawn`. After verification and any Goal close, activate explicitly requested deliveries. An approved legacy task may first need an external-theorem supplement. |
 | `goal-complete` | When the verification endpoint is recorded and the actual host Goal has closed, save its matching `goal_id` and the observed closure `evidence`. Keep the actual verifier outcome distinct from the lifecycle receipt. Ledger-only verification ends when the verification receipt is recorded. |
-| `select-release` | Actual approved `tool_release`, user `approval`, verified `compatibility`, and supported ledger `schema` (currently 1). Retains completed results and rebinds unfinished actions. At a paused, unapplied review boundary, `restart_review:true` and `restart_review_evidence` archive the interrupted round and bindings without counting it. Settle an active application or prepared delivery before switching its release, except when an upgrade must first obtain a supplemental theorem review. |
+| `select-release` | Actual `tool_release`, verified `compatibility`, and supported ledger `schema` (currently 1). Legacy workflows also require user `approval`; research uses the official main check in `workflow.py resume`. Retains completed results and rebinds unfinished actions. At a paused, unapplied review boundary, `restart_review:true` and `restart_review_evidence` archive the interrupted round and bindings without counting it. Settle an active application or prepared delivery before switching its release, except when an upgrade must first obtain a supplemental theorem review. |
 
 The first round contains the confirmed target statements and their applicable
 Main Results conventions. Each later round reviews unsafe components in the confirmed
@@ -118,7 +118,7 @@ When several distinct current Reviewer gates have returned, `scripts/review_disp
   depend on the same claim through other citations or interfaces. Any `sources`
   submitted by the Fixer remain bound to the script cutoff.
 - Explorer returns `no-change`, `candidate`, or a concretely evidenced `blocked`.
-  Use `blocked` when a real refactor decision is needed. A failed attempt to weaken a
+  Use `blocked` when a mathematical blocker needs refactor. A failed attempt to weaken a
   lemma, or an incidental defect Explorer cannot reliably address, goes to ordinary
   review as specified in [verification.md](verification.md).
 - The public route reviewer returns `pass` or `nonpass`. The simplification reviewer
@@ -160,6 +160,30 @@ statement-transition changes trigger affected existing reviews. Newly created an
 previously retired components enter through Explorer. The command independently checks
 the staged binding, recompiles and checks cross-references, and uses just the originating
 updater.
+
+In research, a mathematical blocker enters `refactor-needed`. A blocked Fixer, Explorer
+or Refactor that has found a genuine user decision (for example a checked target
+counterexample) supplies `user_decision_required:true` with the concrete evidence and
+uses the user decision path. Report missing required PDFs via `waiting-source`. Existing
+simplification attempts keep their rollback path.
+
+When an evidenced viable route preserves all confirmed target meanings and membership,
+submit `coordinator-refactor` with the latest `expected_revision`, bound
+`coordinator_session`, current `snapshot_digest`, a stable `route_id`, concrete `plan`,
+viability `evidence` and `target_meaning_evidence`. Use the same route ID for the same
+mathematical approach. On a blocked implementation, read the negative evidence and
+choose a materially different, evidenced route if available. Record a concrete pause
+when progress really needs user input or a missing capability. The coordinator operation
+cannot accept a user decision or clear a user, no-action, capability or source pause.
+It uses the same candidate checks, updater and new independent reviews. Bind the
+fresh worker only after observing its actual host launch, with the existing fallback
+receipt if the configured launch failed.
+
+After `workflow.py resume`, the same operation can use an older research ledger's
+math-only `paused` interruption from Fixer, Explorer, Refactor or open proof obligations.
+Read the saved blocker and current scope before choosing the route. The original round,
+dispositions and staging remain bound. A checkpoint transfer keeps the former Fixer's
+receipt and requires a new Fixer session if that role must continue in the receiving chat.
 
 Use `pause` with `kind` (`user`, `capability`, or `refactor`) and `evidence` for a
 concrete blocking condition. The paused phase and live action tokens are retained.

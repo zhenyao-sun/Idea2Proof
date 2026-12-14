@@ -258,6 +258,16 @@ def pause(state, kind, reason):
     record(state, "pause", pause=state["pause"])
 
 
+def block_for_refactor(state, reason, *, needs_user=False):
+    if state["entry"] != "research" or state["attempt"]:
+        pause(state, "mathematical-blocker", reason)
+    elif needs_user or (state["decision"] or {}).get("targets"):
+        pause(state, "refactor", reason)
+    else:
+        state["phase"] = "refactor-needed"
+        record(state, "refactor-needed", snapshot_digest=live_digest(state), evidence=reason)
+
+
 def ordered(state, ids):
     snapshot = state["snapshot"]
     return [row["id"] for row in snapshot["components"] if row["id"] in ids] if snapshot else []
@@ -481,7 +491,7 @@ def dispatch(state, task):
         return
     require(set(snapshot["cone"]) <= set(state["safe"]), "scope is not fully safe")
     if snapshot["open_obligations"]:
-        pause(state, "mathematical-blocker", "Open proof obligations: " + ", ".join(snapshot["open_obligations"]))
+        block_for_refactor(state, "Open proof obligations: " + ", ".join(snapshot["open_obligations"]))
         return
     check_bound_sources(task, state)
     if state.get("compiled_digest") != live_digest(state):
@@ -620,7 +630,9 @@ def resolve_source(task, state, request):
         require(status == "unavailable" and action["role"] == "reviewer",
                 "confirm an unavailable source with the waiting Reviewer")
         evidence(user_confirmation, field="user source confirmation")
-    if (status == "unavailable" and action["role"] in ("reviewer", "fixer")
+    internal_required = (state["entry"] == "research" and wait["required"]
+                         and action["role"] in ("refactor", "explorer"))
+    if (status == "unavailable" and (action["role"] in ("reviewer", "fixer") or internal_required)
             and user_confirmation is None):
         record(state, "source-still-unavailable", action=action["token"], evidence=evidence(request.get("evidence")))
         if state["phase"] == "review":
@@ -951,6 +963,11 @@ def result(task, state, request):
         wait_source(state, action, request)
         return
     worker_evidence = evidence(request.get("evidence"))
+    needs_user = request.get("user_decision_required", False)
+    if "user_decision_required" in request:
+        require(state["entry"] == "research" and outcome == "blocked"
+                and role in ("fixer", "explorer", "refactor") and isinstance(needs_user, bool),
+                "a user decision flag requires a concrete research blocker")
     record(state, "worker-result", action=action, result=request)
     del state["actions"][action["token"]]
     if role == "reviewer":
@@ -990,7 +1007,7 @@ def result(task, state, request):
                 return
             state["round"]["fixer_identity"] = action["identity"]
             state["phase"] = "fix-interrupted"
-            pause(state, "mathematical-blocker", worker_evidence)
+            block_for_refactor(state, worker_evidence, needs_user=needs_user)
         else:
             require(outcome in ("no-change", "candidate"), "unexpected Fixer result")
             require(set(state["round"]["dispositions"]) == set(state["round"]["issues"]), "every finding needs disposition")
@@ -1010,7 +1027,7 @@ def result(task, state, request):
             set_proposal(state, request, "optimizer")
         elif outcome == "blocked":
             state["phase"] = "explore-interrupted"
-            pause(state, "mathematical-blocker", worker_evidence)
+            block_for_refactor(state, worker_evidence, needs_user=needs_user)
         else:
             finish_explore(state)
     elif role in ("public_route", "simplification"):
@@ -1026,7 +1043,7 @@ def result(task, state, request):
                 state["phase"] = "rollback"
                 state["attempt"]["rollback_reason"] = worker_evidence
             else:
-                pause(state, "mathematical-blocker", worker_evidence)
+                block_for_refactor(state, worker_evidence, needs_user=needs_user)
         elif outcome == "candidate":
             if state["round"]:
                 record_fix(state, action, {**request, "staging": request.get("candidate")})
@@ -1043,7 +1060,8 @@ def result(task, state, request):
         elif state["entry"] == "refactor":
             state["phase"] = "complete"
         else:
-            require(not state["attempt"], "a route implementation must change the route or report failure")
+            require(not state["attempt"] and not action.get("coordinator_route"),
+                    "a route implementation must change the route or report failure")
             return_to_validation(state)
     else:
         raise Rejected("unknown role")
@@ -1358,6 +1376,67 @@ def rollback(task, state, request):
     return writes
 
 
+def coordinator_refactor(state, request):
+    require(state["entry"] == "research" and request.get("coordinator_session") == state["coordinator"]["session"],
+            "only the bound research coordinator can authorize this route")
+    require(request.keys() <= {"op", "expected_revision", "coordinator_session", "snapshot_digest",
+                               "route_id", "plan", "evidence", "target_meaning_evidence"},
+            "coordinator routes cannot carry user decisions, scope changes or candidate approvals")
+    snapshot = live_digest(state)
+    require(request.get("snapshot_digest") == snapshot, "the route must bind the current proof snapshot")
+    require(not state["actions"] and not state["withdrawal"] and not state["attempt"] and not state.get("proposal"),
+            "settle outstanding work, including source waits and rollback, before choosing a route")
+    require(not (state["decision"] or {}).get("targets"), "resolve the pending target meaning decision first")
+    require(state.get("scope") and set(selected_targets(state)) == set(state["snapshot"]["targets"]),
+            "confirm the current targets before choosing a route")
+    round_state = state["round"]
+    if round_state is not None:
+        require(round_state["batch"] and "fixer_identity" in round_state
+                and all(review["verdict"] is not None for review in round_state["reviews"].values()),
+                "complete the independent audits and batching before refactoring their repairs")
+
+    pause_record = state["pause"]
+    if state["phase"] == "refactor-needed":
+        blocker = next((event for event in reversed(state["history"]) if event["kind"] == "refactor-needed"
+                        and event["snapshot_digest"] == snapshot), None)
+        require(blocker is not None, "an evidenced mathematical blocker is required")
+        reason = blocker["evidence"]
+    else:
+        require(state["phase"] == "paused" and pause_record["kind"] == "mathematical-blocker",
+                "an evidenced mathematical blocker is required; honor user and capability pauses")
+        # Schema 1 research ledgers recorded these interruptions as pauses.
+        previous = pause_record["resume"]
+        require((previous == "fix-interrupted" and round_state is not None)
+                or previous in ("explore-interrupted", "implement")
+                or (previous == "dispatch" and state["snapshot"]["open_obligations"] and round_state is None),
+                "this interruption needs its own recovery or user decision")
+        reason = pause_record["reason"]
+
+    route_id = evidence(request.get("route_id"), field="stable route ID").strip().casefold()
+    plan = evidence(request.get("plan"), field="route plan")
+    justification = evidence(request.get("evidence"), field="evidence that this route is viable")
+    unchanged = evidence(request.get("target_meaning_evidence"), field="evidence that target meaning is unchanged")
+    prior = [
+        {"route_id": action.get("coordinator_route"), "plan": action["plan"], "evidence": entry["result"]["evidence"]}
+        for entry in state["history"]
+        if entry["kind"] == "worker-result" and (action := entry["action"])["role"] == "refactor"
+        and action["snapshot_digest"] == snapshot and entry["result"]["verdict"] == "blocked"
+    ]
+    attempted_plans = [item["plan"] for item in prior]
+    for entry in state["history"]:
+        if entry["kind"] == "coordinator-refactor" and entry["snapshot_digest"] == snapshot:
+            require(route_id != entry["route_id"], "this route was already attempted on the current snapshot")
+            attempted_plans.append(entry["plan"])
+    require(plan.casefold().split() not in [old.casefold().split() for old in attempted_plans],
+            "this route was already attempted on the current snapshot")
+    record(state, "coordinator-refactor", route_id=route_id, plan=plan, evidence=justification,
+           target_meaning_evidence=unchanged, snapshot_digest=snapshot, blocker=reason, recovered_pause=pause_record,
+           round=round_state["id"] if round_state else None, coordinator_session=request["coordinator_session"])
+    state.update(phase="implement", pause=None, decision=None)
+    role_action(state, "refactor", plan=plan, coordinator_route=route_id, blocker=reason,
+                prior_blocked_routes=prior, round_state=round_state, cutoff=state["target"].get("cutoff"))
+
+
 def refactor_decision(task, state, request):
     require(state["phase"] == "paused", "record a concrete refactor pause before a decision")
     kind = request.get("decision")
@@ -1411,6 +1490,8 @@ def refactor_decision(task, state, request):
         state["phase"] = "implement"
         role_action(state, "refactor", plan=state["decision"]["plan"], cutoff=state["target"].get("cutoff"),
                     round_state=state["round"])
+    elif previous == "refactor-needed":
+        state["phase"] = previous
     elif state["round"] and not state["actions"] and state["round"]["batch"]:
         resume_fixer(state)
     elif state["actions"] or (previous in ("dispatch", "apply", "rollback", "approved", "delivery", "withdrawn")
@@ -1929,7 +2010,7 @@ def select_release(state, request):
             replace(state, {"token": action["token"], "snapshot_digest": action["snapshot_digest"],
                             "session": action["identity"]["session"],
                             "evidence": "The approved release changed. Restart this unfinished session under its selected version."})
-    record(state, "release-selection", previous=previous, current=selected, approval=request["approval"],
+    record(state, "release-selection", previous=previous, current=selected, approval=request.get("approval"),
            compatibility=request["compatibility"])
 
 
@@ -2077,7 +2158,8 @@ def rebind_scope(state, snapshot, *, keep_round_passes=False):
 
 def change_scope(task, state, request):
     require(state["entry"] in ("guided", "verify", "research") and not state.get("verification")
-            and state["phase"] in ("dispatch", "review", "batch", "fix", "explore", "route", "approved", "paused"),
+            and state["phase"] in ("dispatch", "review", "batch", "fix", "explore", "route", "approved", "paused",
+                                   "refactor-needed"),
             "change the target list at a verification checkpoint")
     require(not state["withdrawal"] and not state["attempt"]
             and not (state["round"] and state["round"]["staging"]),
@@ -2126,6 +2208,8 @@ def operation(task, state, request):
             defer_theorem_delivery(state)
         elif state["phase"] == "withdrawn":
             finish_withdrawal(task, state)
+        elif state["phase"] == "refactor-needed":
+            raise Rejected("record an evidenced coordinator route or a concrete condition that requires pausing")
         elif state["phase"] == "review":
             advance_review(state)
         elif state["phase"] in ("batch", "fix") and any(action["role"] == "reviewer"
@@ -2182,6 +2266,8 @@ def operation(task, state, request):
         kind = request.get("kind")
         require(kind in ("user", "capability", "refactor"), "unknown pause kind")
         pause(state, kind, evidence(request.get("evidence")))
+    elif op == "coordinator-refactor":
+        coordinator_refactor(state, request)
     elif op == "refactor-decision":
         refactor_decision(task, state, request)
     elif op == "checkpoint":
@@ -2382,7 +2468,8 @@ def transact(task, request):
         require(not needs_adoption or op == "adopt-package",
                 "bind the receiving chat with adopt-package before continuing")
         if state["entry"] == "research" and state["phase"] == "paused":
-            require(op in {"adopt-package", "refactor-decision", "checkpoint", "select-release", "set-scope"},
+            require(op in {"adopt-package", "coordinator-refactor", "refactor-decision", "checkpoint",
+                           "select-release", "set-scope"},
                     "the research task is paused; record the authorized resume first")
         if op == "adopt-package":
             require(needs_adoption and target == state["target"], "no matching imported checkpoint to adopt")

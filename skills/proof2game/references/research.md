@@ -16,6 +16,14 @@ Run `scripts/workflow.py begin PROJECT` with JSON on stdin. Give it `note:{input
 
 Use the mechanics in [state](state.md), [verification](verification.md) and [workers](workers.md) for the iterative mathematics only. Follow the verified action token, snapshot, scope and session bindings. Reviewers work independently and source-blind through the required early gates. Always attempt the configured worker model and effort using actual host launch. The Explorer, its same-session Optimizer and any fresh Refactor implementer use gpt-6.3-astra/high by default. Check the actual catalog for candidates only after deciding which configured launch to request. If actual launch fails, record the failure and comparison with a nearby model in the ledger's `model_fallback` receipt, then bind the actual successful independent session with its observed model and effort. Pause with a checkpoint if independence or a suitable available fallback cannot be established.
 
+For an evidenced mathematical blocker with a viable route inside the confirmed scope,
+use the [coordinator refactor transition](state.md#writes-user-decisions-and-rollback).
+Dispatch its fresh Refactor and keep the original suspended round and updater, if any.
+For a restored or upgraded research ledger paused at an older math-only interruption,
+run the same transition after `resume` when its saved evidence supports proceeding.
+Bring confirmed-target changes, required materials and explicit pauses through their
+existing decision and recovery paths.
+
 Use locally registered PDFs first. Public editions of the Research Note are eligible when independently verified under the same source and external-theorem gates. There is no target-date cutoff. Private sources and Lean formalizations are not proof authority. A mathematical publication may be eligible even when also formalized. Continue through the independent proof simplification and same-version closure described in the requirements.
 
 ## Checkpoint and delivery
