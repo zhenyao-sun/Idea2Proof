@@ -188,3 +188,211 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual(resumed["state"]["revision"], revision + 1)
             self.assertEqual(resumed["state"]["phase"], "paused")
             self.assertFalse(journal.exists())
+
+
+class CoordinatorRefactorTest(unittest.TestCase):
+    def setUp(self):
+        self.run = test_state.Ledger()
+        self.run.setUp()
+        self.addCleanup(self.run.doCleanups)
+        note = self.run.project / "note.md"
+        note.write_text("Synthetic research note")
+        self.coordinator = {"session": "fixture-coordinator", "model": "gpt-6.2-sol",
+                            "effort": "medium", "evidence": "synthetic host coordinator"}
+        with patch.object(workflow, "verify_main", return_value="a" * 40):
+            self.run.data = workflow.begin(self.run.project, {
+                "note": {"input": str(note)}, "scope": self.run.scope(), "coordinator": self.coordinator,
+            })
+        self.run.task = Path(self.run.data["task"])
+        shutil.copyfile(ASSETS / "script-template.tex", self.run.task / "main.tex")
+        shutil.copytree(ASSETS / "script-example", self.run.task / "components")
+        self.run.change("init")
+
+    def queue_fixer(self):
+        self.run.change("advance")
+        reviewer = self.run.bind(self.run.action(component="main"))
+        self.run.result(reviewer, "nonpass", issue="Route relies on an unjustified bound.", location="Proof")
+        self.run.pass_component("setting")
+        batcher = self.run.action(role="batcher")
+        self.run.result(batcher, "complete", issue_ids=[reviewer["token"]])
+        return self.run.bind(self.run.action(role="fixer")), reviewer["token"]
+
+    def block_fixer(self, **fields):
+        fixer, issue = self.queue_fixer()
+        staged = self.run.staged("fixer-work")
+        self.run.result(fixer, "blocked", staging=str(staged.relative_to(self.run.task)),
+                        issues={issue: {"status": "blocked", "evidence": "Direct substitution fails."}}, **fields)
+        return fixer, issue
+
+    def choose_route(self, **overrides):
+        ledger = self.run.data["state"]
+        return self.run.change("coordinator-refactor", **{
+            "coordinator_session": ledger["coordinator"]["session"],
+            "snapshot_digest": ledger["snapshot"]["snapshot_digest"],
+            "route_id": "sum-of-nonnegative-terms",
+            "plan": "Bound each of the terms directly.",
+            "evidence": "The assumptions imply each of the three estimates.",
+            "target_meaning_evidence": "The same variables, assumptions and lower bound are retained.",
+            **overrides,
+        })
+
+    def test_blocked_route_then_distinct_refactor_applies_in_original_round(self):
+        fixer, issue = self.block_fixer()
+        before = self.run.data["state"]
+        self.assertEqual(before["phase"], "refactor-needed")
+        self.assertIsNone(before["pause"])
+        self.choose_route()
+        first = self.run.action(role="refactor")
+        self.assertEqual((first["model"], first["effort"]), ("gpt-6.3-astra", "high"))
+        self.assertIsNone(first["identity"])
+        self.assertEqual(first["targets"], before["snapshot"]["targets"])
+        self.assertEqual(first["round_state"], before["round"])
+        binding = {"token": first["token"], "snapshot_digest": first["snapshot_digest"],
+                   "session": "synthetic-fallback", "model": "gpt-6.2-sol", "effort": "high",
+                   "evidence": "Synthetic alternate host launch receipt."}
+        with self.assertRaisesRegex(state.Rejected, "failed requested launch"):
+            self.run.change("bind", **binding)
+        with self.assertRaisesRegex(state.Rejected, "fresh independent"):
+            self.run.change("bind", **{**binding, "session": fixer["identity"]["session"],
+                                       "model": first["model"], "effort": first["effort"]})
+        fallback = {"failure": "Synthetic host rejected requested model availability.",
+                    "comparison": "Synthetic compatible independent worker."}
+        bound = self.run.change("bind", **binding, model_fallback=fallback)
+        self.assertEqual(bound["history"][-1]["requested"], ["gpt-6.3-astra", "high"])
+        self.run.result(self.run.action(role="refactor"), "blocked", evidence="First alternative omits the cross term.")
+        blocked = self.run.data["state"]
+        self.assertEqual(blocked["phase"], "refactor-needed")
+        self.assertIsNone(blocked["pause"])
+        for overrides in ({}, {"route_id": "renamed", "plan": "  BOUND each of the terms directly.  "}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(state.Rejected, "already attempted"):
+                self.choose_route(**overrides)
+        self.choose_route(route_id="complete-square", plan="Prove the bound by completing the square.")
+        second = self.run.action(role="refactor")
+        self.assertNotEqual(second["token"], first["token"])
+        self.assertEqual(second["model"], first["model"])
+        self.assertEqual(second["prior_blocked_routes"], [{
+            "route_id": first["coordinator_route"], "plan": first["plan"],
+            "evidence": "First alternative omits the cross term.",
+        }])
+
+        candidate = self.run.staged("square")
+        (candidate / "components" / "main-proof.tex").write_text(
+            r"Adding \(x\geq0\) to \(x^2\geq0\) gives \(x^2+x\geq0\), hence \(x^2+x+1\geq1\)." + "\n")
+        self.run.result(second, "candidate", **self.run.proposal(candidate))
+        continued = self.run.action(role="fixer")
+        self.assertEqual(continued["identity"], fixer["identity"])
+        self.assertEqual(continued["round"], before["round"]["id"])
+        self.assertEqual(continued["staging"], self.run.proposal(candidate)["candidate"])
+        self.run.result(continued, "candidate", **self.run.proposal(candidate),
+                        issues={issue: {"status": "fixed", "evidence": "The dependency is justified directly."}})
+        applied = self.run.change("apply-candidate",
+                                  changes={"main-proof": {"meaning": "substantive", "meaning_evidence": "New proof."}},
+                                  target_meaning_evidence="Same statement and conventions.", target_meaning_changes=[])
+        self.assertEqual(applied["scope"], before["scope"])
+        self.assertEqual(applied["counters"]["rounds"], before["counters"]["rounds"] + 1)
+        self.assertEqual([item["updater"] for item in applied["history"] if item["kind"] == "apply"], ["proofreader"])
+        self.assertFalse(any(item["kind"] == "user-decision" for item in applied["history"]))
+        self.run.change("advance")
+        fresh = self.run.action(role="reviewer", component="main")
+        self.assertIsNone(fresh["identity"])
+        self.assertNotEqual(fresh["snapshot_digest"], first["snapshot_digest"])
+        self.assertNotIn("prior_blocked_routes", fresh)
+
+    def test_outstanding_audit_source_and_user_pause_are_protected(self):
+        self.run.change("advance")
+        with self.assertRaisesRegex(state.Rejected, "settle outstanding work"):
+            self.choose_route()
+        setting = self.run.action(component="setting")
+        self.run.result(setting, "nonpass", issue="Synthetic setting problem.", location="Setting")
+        self.run.pass_component("main")
+        batcher = self.run.action(role="batcher")
+        self.run.result(batcher, "complete", issue_ids=list(batcher["issues"]))
+        fixer = self.run.bind(self.run.action(role="fixer"))
+        self.run.result(fixer, "waiting-source", source="fixture-source", required=True, location="Proof")
+        with self.assertRaisesRegex(state.Rejected, "source wait"):
+            self.run.result(self.run.action(role="fixer"), "blocked")
+        with self.assertRaisesRegex(state.Rejected, "source waits"):
+            self.choose_route()
+        self.run.change("pause", kind="user", evidence="Synthetic user asked to stop.")
+        with self.assertRaisesRegex(state.Rejected, "outstanding work"):
+            self.choose_route()
+        self.run.change("refactor-decision", decision="no-action", confirmation="Synthetic agreed no action.")
+        with self.assertRaises(state.Rejected):
+            self.choose_route()
+        self.assertEqual(self.run.data["state"]["pause"]["kind"], "no-action")
+
+    def test_target_meaning_changes_cannot_use_coordinator_authority(self):
+        _, issue = self.block_fixer()
+        with self.assertRaisesRegex(state.Rejected, "bound research coordinator"):
+            self.choose_route(coordinator_session="another-chat")
+        with self.assertRaisesRegex(state.Rejected, "current proof snapshot"):
+            self.choose_route(snapshot_digest="stale")
+        with self.assertRaisesRegex(state.Rejected, "user decisions"):
+            self.choose_route(targets=["main"])
+        self.choose_route()
+        candidate = self.run.staged("different-target")
+        target = candidate / "components" / "main.tex"
+        target.write_text(target.read_text().replace(r"\geq", "<", 1))
+        self.run.result(self.run.action(role="refactor"), "candidate", **self.run.proposal(candidate),
+                        issues={issue: {"status": "fixed", "evidence": "Synthetic change proposal."}})
+        with self.assertRaisesRegex(state.Rejected, "target meaning requires user refactor confirmation"):
+            self.run.change("apply-candidate", target_meaning_changes=["main"], target_meaning_evidence="New hypothesis.",
+                            changes={"main": {"meaning": "substantive", "meaning_evidence": "Different domain."},
+                                     "lower-bound": {"transition": "substantive",
+                                                     "transition_evidence": "Different preceding theorem."}})
+        self.assertEqual(self.run.data["state"]["phase"], "apply")
+
+    def test_real_decision_blocker_stays_paused(self):
+        self.block_fixer(user_decision_required=True, evidence="Verified counterexample to the current target.")
+        self.assertEqual(self.run.data["state"]["pause"]["kind"], "refactor")
+        with self.assertRaisesRegex(state.Rejected, "honor user"):
+            self.choose_route()
+        self.run.change("refactor-decision", decision="no-action", confirmation="Synthetic agreement to stop.")
+        with self.assertRaisesRegex(state.Rejected, "honor user"):
+            self.choose_route()
+
+    def test_missing_required_refactor_source_cannot_become_an_alternate_route(self):
+        self.block_fixer()
+        self.choose_route()
+        refactor = self.run.bind(self.run.action(role="refactor"))
+        self.run.result(refactor, "waiting-source", source="fixture-source", required=True, location="Proof")
+        self.run.change("source-resolve", token=refactor["token"], snapshot_digest=refactor["snapshot_digest"],
+                        status="unavailable", evidence="Synthetic source is missing.")
+        self.assertTrue(self.run.action(role="refactor")["waiting"]["required"])
+        with self.assertRaisesRegex(state.Rejected, "source waits"):
+            self.choose_route(route_id="another")
+        with self.assertRaisesRegex(state.Rejected, "resolve the source wait first"):
+            self.run.result(self.run.action(role="refactor"), "blocked")
+
+    def test_older_interrupted_round_survives_resume_and_checkpoint_transfer(self):
+        with patch.object(state, "block_for_refactor", side_effect=lambda ledger, reason, **_:
+                          state.pause(ledger, "mathematical-blocker", reason)):
+            _, issue = self.block_fixer()
+        before = self.run.data["state"]
+        self.assertEqual(before["pause"]["resume"], "fix-interrupted")
+        with patch.object(workflow, "verify_main", return_value="b" * 40):
+            self.run.data = workflow.resume(self.run.task, {
+                "coordinator": self.coordinator, "compatibility": "Synthetic schema 1 compatibility check.",
+            })
+        self.assertEqual(self.run.data["state"]["round"], before["round"])
+        self.assertEqual(self.run.data["state"]["tool_release"], "b" * 40)
+        archive = self.run.project / "interrupted.zip"
+        project_package.export_project(self.run.task, archive)
+        receiving = project_package.import_project(archive, self.run.project / "receiving")
+        self.run.task = Path(receiving["task_directory"])
+        with patch.object(workflow, "verify_main", return_value="b" * 40):
+            self.run.data = workflow.resume(self.run.task, {
+                "coordinator": {**self.coordinator, "session": "fixture-receiver"},
+                "confirmation": "Synthetic authorized checkpoint transfer.",
+            })
+        with self.assertRaisesRegex(state.Rejected, "bound research coordinator"):
+            self.choose_route(coordinator_session=self.coordinator["session"])
+        self.choose_route()
+        action = self.run.action(role="refactor")
+        self.assertEqual(action["round_state"]["batch"], [issue])
+        self.assertEqual(action["round_state"]["staging"], before["round"]["staging"])
+        self.assertIsNone(action["round_state"]["fixer_identity"])
+        self.assertEqual(self.run.data["state"]["counters"], before["counters"])
+        self.assertFalse(any(item["kind"] == "user-decision" for item in self.run.data["state"]["history"]))
+        self.assertIn("Direct substitution fails.", action["round_state"]["dispositions"][issue]["evidence"])
+        self.assertEqual(action["tool_release"], "b" * 40)
