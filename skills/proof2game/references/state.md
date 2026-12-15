@@ -123,8 +123,15 @@ When several distinct current Reviewer gates have returned, `scripts/review_disp
   review as specified in [verification.md](verification.md).
 - The public route reviewer returns `pass` or `nonpass`. The simplification reviewer
   returns `no-simplification` or `simplify`. A negative public verdict or proposed
-  private simplification also takes the concrete repair/simplification `plan`.
-  After implementation and new mathematical review, private comparison returns
+  simplification takes a concrete `plan`. For research, `simplify` also requires
+  `feasible:true`, a numeric `estimated_reduction_percent` of at least 10, and
+  `complexity_evidence` explaining the mathematical basis against the current verified
+  proof. A missing assessment or a below-threshold proposal leaves the review open.
+  Use `no-simplification` with evidence of the completed assessment when no feasible
+  candidate meets the threshold. If citing a candidate's estimate, record both
+  `estimated_reduction_percent` and `complexity_evidence`. This verdict can close the
+  review on the current snapshot. After implementation and new mathematical review,
+  private comparison returns
   `improved`, `worse`, or `tradeoffs`. Tradeoffs also require the main coordinator's
   `decision` (`keep` or `rollback`) and `decision_evidence`.
 - A Refactor implementation returns `candidate`, `no-change`, or `blocked`. A
@@ -207,6 +214,12 @@ Put private comparison snapshots and render evidence under the task's top-level
 `review-evidence/` directory and record their exact paths. That directory is not a
 script asset, so rollback leaves its bytes and paths intact. It is for evidence,
 not for assets included in the live or staged TeX.
+
+When upgrading or adopting a research checkpoint, a pending simplification proposed
+before the entry assessment was required returns to a fresh route review if its
+candidate has yet to be applied. The original proposal, receipts and staged files
+are retained as an unimplemented proposal for reassessment. Completed closing reviews
+and attempts already applied continue through their saved verification or comparison steps.
 
 If an application or rollback is interrupted, `recover` resumes its journal only from
 the bound old or already applied bytes. It stops on unrelated external changes. If status
