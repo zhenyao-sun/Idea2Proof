@@ -190,7 +190,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertFalse(journal.exists())
 
 
-class CoordinatorRefactorTest(unittest.TestCase):
+class ResearchFixture(unittest.TestCase):
     def setUp(self):
         self.run = test_state.Ledger()
         self.run.setUp()
@@ -208,6 +208,9 @@ class CoordinatorRefactorTest(unittest.TestCase):
         shutil.copytree(ASSETS / "script-example", self.run.task / "components")
         self.run.change("init")
 
+
+
+class CoordinatorRefactorTest(ResearchFixture):
     def queue_fixer(self):
         self.run.change("advance")
         reviewer = self.run.bind(self.run.action(component="main"))
@@ -396,3 +399,141 @@ class CoordinatorRefactorTest(unittest.TestCase):
         self.assertFalse(any(item["kind"] == "user-decision" for item in self.run.data["state"]["history"]))
         self.assertIn("Direct substitution fails.", action["round_state"]["dispositions"][issue]["evidence"])
         self.assertEqual(action["tool_release"], "b" * 40)
+
+
+class ClosingSimplificationTest(ResearchFixture):
+    estimate = {
+        "plan": "Derive the main inequality directly from the nonnegative terms.",
+        "feasible": True,
+        "estimated_reduction_percent": 10,
+        "complexity_evidence": "Adding the nonnegative terms removes the auxiliary bound and its proof.",
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.run.evaluate(), "route")
+
+    def test_incomplete_and_below_threshold_proposals_leave_assessment_open(self):
+        action = self.run.bind(self.run.action(role="simplification"))
+        self.assertEqual(action["minimum_reduction_percent"], 10)
+        before = (self.run.task / state.STATE_FILE).read_bytes()
+        for changes, message in (
+            ({"estimated_reduction_percent": 9.99}, "below the 10%"),
+            ({"estimated_reduction_percent": None}, "percentage from 0 to 100"),
+            ({"estimated_reduction_percent": True}, "percentage from 0 to 100"),
+            ({"estimated_reduction_percent": "10"}, "percentage from 0 to 100"),
+            ({"estimated_reduction_percent": float("nan")}, "percentage from 0 to 100"),
+            ({"complexity_evidence": " "}, "concrete mathematical complexity evidence"),
+            ({"feasible": False}, "proposed route is feasible"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(state.Rejected, message):
+                self.run.result(action, "simplify", **(self.estimate | changes))
+            self.assertEqual((self.run.task / state.STATE_FILE).read_bytes(), before)
+            self.assertEqual(self.run.action(role="simplification")["token"], action["token"])
+        for field in ("estimated_reduction_percent", "complexity_evidence"):
+            with self.subTest(missing=field), self.assertRaises(state.Rejected):
+                self.run.result(action, "simplify", **{key: value for key, value in self.estimate.items() if key != field})
+            self.assertEqual((self.run.task / state.STATE_FILE).read_bytes(), before)
+
+    def test_exact_threshold_queues_fresh_refactor_on_reviewed_checkpoint(self):
+        reviewer = self.run.bind(self.run.action(role="simplification"))
+        accepted = self.run.result(reviewer, "simplify", **self.estimate)
+        action = self.run.action(role="refactor")
+        self.assertEqual(action["snapshot_digest"], reviewer["snapshot_digest"])
+        self.assertIsNone(action["identity"])
+        self.assertEqual(action["route_result"]["session"], reviewer["identity"]["session"])
+        self.assertEqual(action["route_result"]["estimated_reduction_percent"], 10)
+        self.assertEqual(action["route_result"]["complexity_evidence"], self.estimate["complexity_evidence"])
+        self.assertEqual(accepted["attempt"]["checkpoint"], accepted["checkpoints"][-1]["commit"])
+
+    def test_above_threshold_attempt_keeps_post_review_comparison(self):
+        self.run.result(self.run.action(role="simplification"), "simplify",
+                        **(self.estimate | {"estimated_reduction_percent": 17.5}))
+        candidate = self.run.staged()
+        self.run.work_on_proof(candidate)
+        self.run.result(self.run.action(role="refactor"), "candidate", **self.run.proposal(candidate))
+        self.run.change("apply-candidate",
+                        changes={"main-proof": {"meaning": "substantive", "meaning_evidence": "Synthetic new proof."}},
+                        target_meaning_evidence="Unchanged theorem.")
+        self.assertEqual(self.run.evaluate(), "compare")
+        comparison = self.run.action(role="simplification")
+        self.assertNotIn("minimum_reduction_percent", comparison)
+        reviewed = self.run.result(comparison, "improved", evidence="The fully reviewed route is modestly simpler.")
+        self.assertEqual(reviewed["history"][-1]["decision"], "keep")
+        self.assertIsNone(reviewed["attempt"])
+        self.assertEqual(self.run.change("advance")["phase"], "route")
+        self.assertEqual(self.run.action(role="simplification")["minimum_reduction_percent"], 10)
+
+    def test_completed_below_threshold_assessment_seals_same_version(self):
+        action = self.run.action(role="simplification")
+        main = self.run.task / "main.tex"
+        before = main.read_bytes()
+        self.run.result(action, "no-simplification", estimated_reduction_percent=6,
+                        complexity_evidence="Only one auxiliary estimate can be shortened.",
+                        evidence="The completed assessment found no other feasible route.")
+        closing = self.run.change("advance")
+        self.assertEqual(closing["phase"], "complete")
+        self.assertEqual(closing["verification"]["approval"]["working_snapshot_digest"], action["snapshot_digest"])
+        self.assertEqual(closing["verification"]["approval"]["route_review_result"]["estimated_reduction_percent"], 6)
+        self.assertFalse(any(item["kind"] == "route-attempt" for item in closing["history"]))
+        self.assertEqual(main.read_bytes(), before)
+
+    def test_required_source_wait_cannot_close_assessment(self):
+        reviewer = self.run.bind(self.run.action(role="simplification"))
+        self.run.result(reviewer, "waiting-source", source="synthetic-source", required=True, location="Route assessment")
+        self.run.change("source-resolve", token=reviewer["token"], snapshot_digest=reviewer["snapshot_digest"],
+                        status="unavailable", evidence="The required source is unavailable.")
+        with self.assertRaisesRegex(state.Rejected, "resolve the source wait first"):
+            self.run.result(self.run.action(role="simplification"), "no-simplification")
+
+    def save_pre_policy_attempt(self):
+        # Simulate the earlier schema-1 receipt shape at a pending implementation.
+        ledger = self.run.data["state"]
+        for receipt in (ledger["attempt"]["route_review"], ledger["route"]):
+            for field in ("estimated_reduction_percent", "complexity_evidence", "feasible"):
+                receipt.pop(field, None)
+        state.atomic_write(self.run.task / state.STATE_FILE, state.json_bytes(ledger))
+
+    def test_resume_reassesses_older_staged_but_unapplied_candidate(self):
+        self.run.result(self.run.action(role="simplification"), "simplify", **self.estimate)
+        candidate = self.run.staged()
+        self.run.work_on_proof(candidate)
+        self.run.result(self.run.action(role="refactor"), "candidate", **self.run.proposal(candidate))
+        self.save_pre_policy_attempt()
+        with self.assertRaisesRegex(state.Rejected, "reassess the pending simplification"):
+            self.run.change("apply-candidate")
+        before = self.run.data["state"]
+        with patch.object(workflow, "verify_main", return_value="b" * 40):
+            self.run.data = workflow.resume(self.run.task, {
+                "coordinator": self.coordinator, "compatibility": "Synthetic schema 1 compatibility check.",
+            })
+        resumed = self.run.data["state"]
+        self.assertEqual(resumed["snapshot"], before["snapshot"])
+        self.assertEqual(resumed["counters"], before["counters"])
+        self.assertEqual(resumed["safe"], before["safe"])
+        self.assertTrue(candidate.is_dir())
+        self.assertEqual(resumed["phase"], "dispatch")
+        self.run.change("advance")
+        reassessment = self.run.action(role="simplification")
+        self.assertIsNone(reassessment["identity"])
+        self.assertEqual(reassessment["prior_attempts"][-1]["decision"], "reassess")
+        self.assertEqual(reassessment["prior_attempts"][-1]["proposal"], before["proposal"])
+
+    def test_adoption_reassesses_older_pending_route_after_explicit_resume(self):
+        self.run.result(self.run.action(role="simplification"), "simplify", **self.estimate)
+        self.run.change("pause", kind="user", evidence="Synthetic user asked to pause.")
+        self.save_pre_policy_attempt()
+        archive = self.run.project / "paused.zip"
+        project_package.export_project(self.run.task, archive)
+        restored = project_package.import_project(archive, self.run.project / "receiver")
+        self.run.task = Path(restored["task_directory"])
+        with patch.object(workflow, "verify_main", return_value="b" * 40):
+            self.run.data = workflow.resume(self.run.task, {
+                "coordinator": {**self.coordinator, "session": "synthetic-receiver"},
+                "confirmation": "Synthetic accepted transfer.",
+            })
+        self.assertEqual(self.run.data["state"]["pause"]["kind"], "user")
+        self.assertFalse(self.run.data["actions"])
+        self.run.change("refactor-decision", decision="resume", confirmation="Synthetic explicit continuation.")
+        self.run.change("advance")
+        self.assertEqual(self.run.action(role="simplification")["minimum_reduction_percent"], 10)

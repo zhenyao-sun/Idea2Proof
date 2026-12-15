@@ -20,6 +20,7 @@ import manuscript
 
 REVIEW_LIMIT = 10
 STATEMENT_EXPRESSION_POLICY = 1
+MIN_SIMPLIFICATION_REDUCTION_PERCENT = 10
 
 GATES = manuscript.GATES
 EXTERNAL_THEOREM_GATE = manuscript.EXTERNAL_THEOREM_GATE
@@ -510,8 +511,11 @@ def dispatch(state, task):
         return
     state["phase"] = "route"
     role = "public_route" if state["target"]["project_type"] == "public" else "simplification"
+    threshold = ({"minimum_reduction_percent": MIN_SIMPLIFICATION_REDUCTION_PERCENT}
+                 if state["entry"] == "research" else {})
     role_action(state, role, cutoff=state["target"].get("cutoff"), prior_attempts=route_attempt_history(state),
-                findings=state["findings"], report_sha256=report_digest(task, state["findings"]))
+                findings=state["findings"], report_sha256=report_digest(task, state["findings"]),
+                **threshold)
 
 
 def route_attempt_history(state):
@@ -630,8 +634,9 @@ def resolve_source(task, state, request):
         require(status == "unavailable" and action["role"] == "reviewer",
                 "confirm an unavailable source with the waiting Reviewer")
         evidence(user_confirmation, field="user source confirmation")
+    closing_assessment = action["role"] == "simplification" and state["phase"] == "route"
     internal_required = (state["entry"] == "research" and wait["required"]
-                         and action["role"] in ("refactor", "explorer"))
+                         and (action["role"] in ("refactor", "explorer") or closing_assessment))
     if (status == "unavailable" and (action["role"] in ("reviewer", "fixer") or internal_required)
             and user_confirmation is None):
         record(state, "source-still-unavailable", action=action["token"], evidence=evidence(request.get("evidence")))
@@ -1101,6 +1106,20 @@ def route_result(task, state, action, request):
     project_type = state["target"]["project_type"]
     require(verdict in (("pass", "nonpass") if project_type == "public" else ("no-simplification", "simplify")),
             "route verdict incompatible with project type")
+    if state["entry"] == "research":
+        has_estimate = any(key in request for key in ("plan", "estimated_reduction_percent", "complexity_evidence"))
+        if verdict == "simplify" or has_estimate:
+            reduction = request.get("estimated_reduction_percent")
+            require(type(reduction) in (int, float) and 0 <= reduction <= 100,
+                    "provide the estimated overall mathematical complexity reduction as a percentage from 0 to 100")
+            rationale = evidence(request.get("complexity_evidence"), field="concrete mathematical complexity evidence")
+            if verdict == "simplify":
+                require(request.get("feasible") is True, "confirm that the proposed route is feasible")
+                require(reduction >= MIN_SIMPLIFICATION_REDUCTION_PERCENT,
+                        "the estimated reduction is below the 10% threshold; continue assessing feasible routes")
+            result.update(estimated_reduction_percent=reduction, complexity_evidence=rationale)
+        if verdict == "simplify":
+            result["feasible"] = True
     state["route"] = result
     if verdict in ("pass", "no-simplification"):
         if refresh_statement_expression(state):
@@ -1969,6 +1988,29 @@ def defer_theorem_delivery(state):
     record(state, "delivery-awaiting-external-theorem-review", components=ordered(state, pending_theorem_reviews(state)))
 
 
+def unapplied_legacy_simplification(state):
+    attempt = state.get("attempt")
+    phase = (state.get("pause") or {}).get("resume", state["phase"])
+    if state["entry"] != "research" or not attempt or phase not in ("implement", "apply"):
+        return False
+    review = attempt["route_review"]
+    return (review["snapshot_digest"] == live_digest(state)
+            and state["round"] is None and "estimated_reduction_percent" not in review)
+
+
+def reopen_legacy_simplification(state):
+    if not unapplied_legacy_simplification(state):
+        return
+    record(state, "route-resolution", attempt=state["attempt"], decision="reassess",
+           reason="The unimplemented route requires the current simplification entry assessment.",
+           actions=list(state["actions"].values()), proposal=state.get("proposal"))
+    state.update(attempt=None, route=None, actions={}, proposal=None)
+    if state["phase"] == "paused":
+        state["pause"]["resume"] = "dispatch"
+    else:
+        state["phase"] = "dispatch"
+
+
 def select_release(state, request):
     selected = evidence(request.get("tool_release"))
     require(selected != state["tool_release"], "the task already uses this release")
@@ -1976,6 +2018,7 @@ def select_release(state, request):
         evidence(request.get("approval"))
     evidence(request.get("compatibility"))
     require(request.get("schema") == state["schema"], "new release must support the exact task state schema")
+    reopen_legacy_simplification(state)
     phase = state["phase"]
     supplements = pending_theorem_reviews(state)
     require(phase != "apply" and (state["entry"] == "research" or phase not in ("approved", "delivery") or supplements),
@@ -2071,6 +2114,7 @@ def adopt_package(state, request, receipt):
     state.update(package_id=receipt["package_id"], host="codex-cloud", coordinator=coordinator,
                  goal=goal, goal_fallback=fallback, goal_complete=None, tool_release=selected, used_sessions={})
 
+    reopen_legacy_simplification(state)
     # No imported session is live in the recipient account. Keep completed
     # receipts, and use the usual replacement rules for unfinished roles.
     pause_record = state.get("pause")
@@ -2197,6 +2241,7 @@ def operation(task, state, request):
     writes = {}
     history_offset = len(state["history"])
     if op == "advance":
+        reopen_legacy_simplification(state)
         if state["phase"] == "approved":
             if refresh_statement_expression(state):
                 state["phase"] = "dispatch"
@@ -2484,6 +2529,8 @@ def transact(task, request):
             require(target == state["target"], "target changed during verification setup")
             if op == "init" and state["phase"] == "setup":
                 attach_script(task, state, request)
+            elif op == "select-release" and state["entry"] == "research":
+                select_release(state, request)
             elif op == "track-goal":
                 track_goal(state, request)
             elif op == "pause" and state["phase"] == "setup":
@@ -2504,6 +2551,9 @@ def transact(task, request):
         live, _ = parse_script(task / "main.tex", state)
         require(target == state["target"] and live["snapshot_digest"] == live_digest(state),
                 "target or live script changed outside the saved transaction; reject stale results")
+        if op in ("bind", "result", "apply-candidate"):
+            require(not unapplied_legacy_simplification(state),
+                    "resume or advance to reassess the pending simplification before implementation")
         journal_operation = op in ("apply-candidate", "rollback")
         # Only manuscript file writes need a pre-mutation ledger for journal recovery.
         # All other operations mutate a freshly loaded in-memory object and commit atomically.
